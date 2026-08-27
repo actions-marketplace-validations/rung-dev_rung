@@ -32,8 +32,11 @@ installed package ships its own copy as package data):
 }
 ```
 
-- `version` (int, optional): policy schema version. The gate accepts it but does
-  not require it or check its value; it is a label for humans.
+- `version` (int, required): policy format version, and it must be `2`. A
+  missing, non-integer, or unknown version blocks. The majors disagree about what
+  the numbers mean (v1's rung ladder ran `0..4`, so `min_rung: 1` was permissive
+  there and is the maximum here), so a version the gate cannot read is a policy
+  whose meaning it would have to guess.
 - `min_rung` (object, required): the minimum rung each risk tier must reach to
   ship. A claim below its tier's floor blocks. Every tier the gate uses must have
   an integer floor in `[0, 1]`. The default is `1` everywhere: shipped ⇒ observed.
@@ -75,11 +78,14 @@ adds a **cross-model** qualifier; critical adds a **cross-lab** qualifier. So an
 author `rung run` bundle passes at low and blocks at medium+ until an independent
 reviewer attests.
 
-**Fail-closed.** An unknown or missing key, a non-int `min_rung`, an
-out-of-range floor, an unknown `require_context` value, a non-list
+**Fail-closed.** A missing, non-integer, or unknown `version`, an unknown or
+missing key, a non-int `min_rung`, an out-of-range floor, an unknown
+`require_context` value, a non-list
 `no_skip_tiers`/`require_cross_model`/`require_cross_lab`, or a `require_method`
 naming an unknown tier or method all block rather than shipping with a check
-disabled. **Fail-closed is not fail-strict:** a structurally valid but non-enforcing
+disabled. `version` is checked before the unknown-key check, so a policy from a
+later rung reports its version rather than pointing you at a key that looks like
+a typo. **Fail-closed is not fail-strict:** a structurally valid but non-enforcing
 policy (empty `require_context`, all-zero `min_rung`, `allow_dismiss_gaps:true`)
 is accepted, so pinning the policy is an operator responsibility. See
 `policy/README.md` for the full field reference and per-tier calibration.
@@ -94,15 +100,24 @@ check that decides the verdict, so a schema-valid bundle is not necessarily gate
 bundle stamped `evidence-bundle/v1` is **refused** with a regenerate message
 (exit 2), not silently blocked: the rung/method/context meanings changed in v2.
 
-Smallest bundle that runs (a single low-tier observation, one artifact):
+Smallest bundle that runs (a single low-tier observation, one artifact). The gate
+reads only a subset of this, but the example carries every schema-required field,
+so a bundle written from it validates against the published schema as well as
+gating:
 
 ```json
 {
   "schema": "evidence-bundle/v2",
-  "change": { "producer": { "lab": "your-lab" } },
+  "change": {
+    "repo": "what surface changed, in prose",
+    "s0": "n/a (single-run witness, no baseline)",
+    "s1": "working tree / as-invoked: mytool --check",
+    "producer": { "lab": "your-lab" }
+  },
   "claims": [
     {
-      "id": "c1", "risk_tier": "low", "rung": 1, "method": "single",
+      "id": "c1", "claim": "Drove the cli surface: mytool --check",
+      "risk_tier": "low", "rung": 1, "method": "single",
       "context": "author", "verdict": "pass",
       "artifacts": [
         { "id": "a1", "role": "capture", "media": "text/plain",

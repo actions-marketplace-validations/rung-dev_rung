@@ -10,6 +10,7 @@ This file inserts REPO/src on sys.path itself, so it also runs under a plain
 import contextlib
 import importlib.resources
 import io
+import json
 import os
 import pathlib
 import re
@@ -44,6 +45,50 @@ def _muffle():
     """Swallow a main()'s stdout/stderr so the test log stays clean."""
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         yield
+
+
+def _schema_required_violations(doc):
+    """Required-field violations of `doc` against the reference schema.
+
+    A deliberate SUBSET of JSON Schema: it walks `required` arrays through
+    `properties`, `items`, and `$ref` into `$defs`, and checks nothing else (no
+    types, no enums, no `oneOf` branch selection, no formats). The runtime is
+    stdlib-only and ships no validator, and this is test-only scaffolding, so it
+    stays small enough to audit by eye rather than becoming a second
+    implementation of the schema.
+
+    Returns a list of `path: missing required 'key'` strings, empty when clean.
+    """
+    schema = json.loads(SOURCE_SCHEMA.read_text())
+    defs = schema.get("$defs", {})
+
+    def deref(spec):
+        # One hop is enough: the schema never chains $ref through another $ref.
+        ref = spec.get("$ref")
+        return defs[ref.split("/")[-1]] if ref else spec
+
+    def walk(node, spec, path, out):
+        if not isinstance(node, dict):
+            return
+        for key in spec.get("required", []):
+            if key not in node:
+                out.append(f"{path}: missing required {key!r}")
+        props = spec.get("properties", {})
+        for key, val in node.items():
+            sub = props.get(key)
+            if sub is None:
+                continue  # an undeclared key is the root-key test's business
+            sub = deref(sub)
+            if sub.get("type") == "array" and isinstance(val, list):
+                item = deref(sub.get("items", {}))
+                for i, elem in enumerate(val):
+                    walk(elem, item, f"{path}.{key}[{i}]", out)
+            elif isinstance(val, dict):
+                walk(val, sub, f"{path}.{key}", out)
+
+    out = []
+    walk(doc, schema, "<root>", out)
+    return out
 
 
 class ResolverHappyPath(unittest.TestCase):
@@ -170,6 +215,150 @@ class PackagingArtifacts(unittest.TestCase):
         self.assertTrue(doc["$id"].endswith("/" + SCHEMA_NAME),
                         "schema $id basename must equal the schema filename")
 
+    # --- gate-pass implies schema-valid, for the bundles rung itself vouches for -
+    #
+    # The gate is not a validator and this does not make it one. It pins the
+    # narrower direction that WAS unpinned: nothing rung produces or ships may
+    # gate-pass while violating the schema published at its own $id. Two
+    # populations are covered because they are the two rung is accountable for:
+    # the worked examples in gate/cases/ (which the README points readers at) and
+    # live output from all three emitters (run, run --diff, attest).
+    #
+    # Known and deliberately NOT closed here: a hand-authored or third-party
+    # bundle can still gate-pass while schema-invalid. Measured, on a real
+    # producer bundle with the field deleted in place: dropping `claims[].claim`,
+    # `claims[].id`, `change.s1`, or `change.repo` all still exit 0, because the
+    # gate reads what it needs and ignores the rest. Only `change.producer` blocks,
+    # and only because independence is undefined without a lab. Closing that needs
+    # a validator inside the gate, which is a separate decision: it would make the
+    # schema load-bearing at runtime and has to stay deterministic and fail-closed.
+    # Revisit if a second producer (a converter, or another tool writing v2)
+    # appears, since that population is exactly the unguarded one.
+    def test_subset_validator_detects_a_known_violation(self):
+        # Negative control, and it comes first on purpose. The two tests below
+        # assert an absence, so a validator that silently found nothing would make
+        # them pass vacuously. This proves the walk reaches into an array element
+        # via $ref ($defs.claim) and into a nested object (change), which are the
+        # two traversals the real checks depend on.
+        doc = json.loads(FLAGSHIP.read_text())
+        self.assertEqual(_schema_required_violations(doc), [],
+                         "the flagship case must be clean before it is mutated")
+        for path, mutate, want in (
+            ("claims[0].claim", lambda d: d["claims"][0].pop("claim"), "claim"),
+            ("claims[0].id", lambda d: d["claims"][0].pop("id"), "id"),
+            ("change.repo", lambda d: d["change"].pop("repo"), "repo"),
+            ("change.producer.lab", lambda d: d["change"]["producer"].pop("lab"), "lab"),
+        ):
+            with self.subTest(removed=path):
+                bad = json.loads(FLAGSHIP.read_text())
+                mutate(bad)
+                found = _schema_required_violations(bad)
+                self.assertTrue(any(want in v for v in found),
+                                f"removing {path} must be reported, got {found}")
+
+    def test_shipped_cases_gate_pass_and_are_schema_valid(self):
+        # gate/cases/ are the public worked examples and they also run in the gate
+        # suite, so a case that gate-passes while violating the published schema
+        # would be rung shipping a counterexample to its own schema.
+        import rung.gate as gate
+        cases = sorted((REPO / "gate" / "cases").glob("*/bundle.json"))
+        self.assertGreaterEqual(len(cases), 5, "expected the shipped case fixtures")
+        policy = json.loads(SOURCE_POLICY.read_text())
+        checked = 0
+        for path in cases:
+            with self.subTest(case=path.parent.name):
+                doc = json.loads(path.read_text())
+                self.assertEqual(_schema_required_violations(doc), [],
+                                 f"{path.parent.name} violates the published schema")
+                # Only bundles the gate actually PASSES carry the implication; a
+                # case that demonstrates a block is still required to be valid
+                # (checked above) but says nothing about gate-pass.
+                if gate.gate(doc, policy, path.parent)["verdict"] == "pass":
+                    checked += 1
+        self.assertGreater(checked, 0,
+                           "no shipped case gate-passes, so the implication is untested")
+
+    def test_live_producer_output_is_schema_valid(self):
+        # All three emitters, because each writes a different shape: a plain run,
+        # a --diff run (adds `differential` plus the s0/s1 capture pair), and
+        # attest (adds `attestation`, whose required key sits under a oneOf). Each
+        # is asserted to gate-pass first, so this is gate-pass implies
+        # schema-valid, not merely schema-valid.
+        import rung.attest as attest
+        import rung.run as run
+        with tempfile.TemporaryDirectory() as d:
+            tmp = pathlib.Path(d)
+            plain, diff = tmp / "plain", tmp / "diff"
+            base = ["--rung", "1", "--surface", "cli", "--tier", "low"]
+            with _muffle():
+                rc = run.main(base + ["--out", str(plain), "--",
+                                      sys.executable, "-c", "print('hi')"])
+            self.assertEqual(rc, 0, "plain run should gate-pass")
+            with _muffle():
+                rc = run.main(base + ["--diff", "--out", str(diff), "--",
+                                      sys.executable, "-c", "print('a')", ":::",
+                                      sys.executable, "-c", "print('b')"])
+            self.assertEqual(rc, 0, "--diff run should gate-pass")
+            emitted = {"run": plain / "bundle.json", "run --diff": diff / "bundle.json"}
+            for label, path in list(emitted.items()):
+                with self.subTest(emitter=label):
+                    self.assertEqual(
+                        _schema_required_violations(json.loads(path.read_text())), [],
+                        f"{label} emitted a bundle the published schema rejects")
+            # attest amends a bundle and prints it to stdout, so capture rather
+            # than read a file.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                rc = attest.main(["--model", "reviewer-x", "--verdict", "pass",
+                                  str(plain / "bundle.json")])
+            self.assertEqual(rc, 0, "attest should re-gate to a pass")
+            self.assertEqual(
+                _schema_required_violations(json.loads(buf.getvalue())), [],
+                "attest emitted a bundle the published schema rejects")
+
+    def test_doc_bundle_examples_are_schema_valid(self):
+        # This is the one that found something. The skill's "smallest bundle that
+        # runs" example omitted change.repo / s0 / s1 and claims[].claim, all four
+        # schema-required, so it gate-passed while failing validation against the
+        # schema published at its own $id. It also contradicted its own prose a
+        # dozen lines below, which lists those exact fields as required. The skill
+        # ships in the wheel and `rung skill --install` copies it into an agent's
+        # context, so a copied example is a bundle-writing instruction.
+        #
+        # Scans every markdown doc rung ships for fenced json/jsonc blocks that
+        # parse and declare the v2 schema major, so a new example in any of them is
+        # covered without registering it here.
+        import rung.gate as gate
+        docs = [REPO / n for n in ("README.md", "SECURITY.md", "THREAT-MODEL.md",
+                                   "VERIFYING-RUNG-WITH-RUNG.md")]
+        docs += [REPO / "policy" / "README.md", SOURCE_SKILL / "SKILL.md"]
+        docs += sorted((SOURCE_SKILL / "references").glob("*.md"))
+        found = 0
+        for doc in docs:
+            if not doc.exists():
+                continue
+            blocks = re.findall(r"```(?:json|jsonc)\n(.*?)```", doc.read_text(), re.S)
+            for i, block in enumerate(blocks):
+                try:
+                    parsed = json.loads(block)
+                except ValueError:
+                    continue  # a truncated or annotated excerpt, not a whole bundle
+                if not isinstance(parsed, dict):
+                    continue
+                if parsed.get("schema") != gate.SCHEMA_MAJOR:
+                    continue  # a policy or a verdict, not a bundle
+                found += 1
+                rel = doc.relative_to(REPO)
+                with self.subTest(doc=str(rel), block=i):
+                    self.assertEqual(
+                        _schema_required_violations(parsed), [],
+                        f"{rel} block {i} is a bundle example the published schema "
+                        f"rejects; an agent copying it writes an invalid bundle")
+        self.assertGreater(found, 0,
+                           "no bundle example found in the shipped docs, so this "
+                           "check is vacuous (did a fence label or the schema "
+                           "major change?)")
+
     def test_run_output_keys_declared_in_schema_root(self):
         # Regression: `rung run` stamps a top-level `policy_pin`, but the schema
         # root declared additionalProperties:false and did NOT list it, so every
@@ -239,6 +428,17 @@ class PackagingArtifacts(unittest.TestCase):
         self.assertIsNotNone(
             re.search(r"(?m)^dependencies\s*=\s*\[\s*\]\s*$", text),
             "pyproject.toml [project].dependencies must be an empty list")
+
+    def test_pyproject_declares_posix_only(self):
+        # `rung run` kills its probe by process group (os.killpg / SIGKILL), so the
+        # witness is POSIX-only. That was undeclared: no OS classifier, no README
+        # line, and off-POSIX the AttributeError surfaced as an opaque exit 2. The
+        # classifier is the machine-readable half of the declaration (pip and PyPI
+        # read it), so it is pinned here; run.py's up-front refusal is pinned in
+        # test_run.py.
+        text = PYPROJECT.read_text()
+        self.assertIn('"Operating System :: POSIX"', text,
+                      "pyproject.toml classifiers must declare Operating System :: POSIX")
 
     def test_pyproject_console_script_entry(self):
         # US3: the installed `rung` command dispatches to rung.cli:main.

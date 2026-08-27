@@ -82,7 +82,7 @@ $ rung gate claim.json --tier high
     "c1: tier high requires context >= independent, got author",
     "c1: tier high requires a cross-model qualifier, which needs context=independent (got author)"
   ],
-  "gate_sha256": "4f750b77…",     // which exact gate logic decided
+  "gate_sha256": "d0237544…",     // which exact gate logic decided
   "policy_sha256": "4e6c2637…"    // under which exact policy
 }
 ```
@@ -127,6 +127,11 @@ verify as it works.
 ```bash
 pip install rung-ai
 ```
+
+Python 3.9 or newer, no dependencies. `rung run` launches and kills real processes
+by process group, so the witness needs a POSIX platform (Linux, macOS, a
+container); it refuses others up front. `rung gate` and `rung attest` read and
+hash files, so they run anywhere Python does.
 
 (pipx, uv, Homebrew, a container image, or the GitHub Action: see
 [Other ways to install and run](#other-ways-to-install-and-run).)
@@ -222,8 +227,8 @@ rung isn't any of those, and doesn't replace them:
 
 ## How rung is different
 
-No single tool sits where rung sits. Each piece exists somewhere else; the
-combination is the new part.
+Every piece of rung exists somewhere else. The combination, and the vocabulary
+that makes it checkable, is the new part.
 
 - **Build-provenance attestation (SLSA, in-toto)** records how an artifact was
   *built*, and by whom, and signs it. rung records how a change was *verified*
@@ -243,13 +248,19 @@ combination is the new part.
   scorer. rung makes no quality judgment, runs no model, and touches no network:
   it records a portable, per-change proof that a real run happened and gates it
   offline. Running the real thing is ordinary practice; the re-checkable
-  per-change record is the part missing elsewhere.
+  per-change record is the part a score does not give you.
 
 The gap rung fills is the *intersection*: run-realness (rung 0 vs 1) × who
 checked × a portable per-change record × an offline, no-crypto, agent-loop-native
-gate. The independence angle it leans hardest on, **a different model, run blind,
-re-deriving the verdict from the captured bytes**, is the corner no neighbor
-occupies.
+gate. The independence angle it leans hardest on is **a different model, run
+blind, re-deriving the verdict from the captured bytes**, recorded as a qualifier
+the gate can demand and byte-anchor to the captures it verified itself.
+
+rung holds no keys and verifies no signature. Signing, key custody, trust roots,
+and transparency logs belong to the ecosystem that already does them well. What
+the gate checks is structural: that an independent reviewer is on record, that its
+model or lab differs from the producer's, and that its verdict is byte-bound to
+the captures the gate re-hashed itself. Presence, not authenticity.
 
 ## What rung doesn't claim
 
@@ -300,11 +311,11 @@ reviewer's call; rung's job is making the check itself accountable.
 - **Container.** A pinned image is published to GHCR on each release; its exit
   code is the gate verdict, so it drops into any runner that can pull an image:
   ```bash
-  docker run --rm -v "$PWD:/w" -w /w ghcr.io/rung-dev/rung:0.6.0 gate bundle.json
+  docker run --rm -v "$PWD:/w" -w /w ghcr.io/rung-dev/rung:0.7.0 gate bundle.json
   ```
 - **GitHub Actions.** Gate a bundle with no install step via the published
   [action](https://github.com/marketplace/actions/rung-gate)
-  (`uses: rung-dev/rung@v0.6.0`); it fails the build on anything but exit 0.
+  (`uses: rung-dev/rung@v0.7.0`); it fails the build on anything but exit 0.
 - **From a checkout**, no install, with `src/` on the path:
   ```bash
   PYTHONPATH=src python3 -m rung.cli gate bundle.json   # same as: rung gate ...

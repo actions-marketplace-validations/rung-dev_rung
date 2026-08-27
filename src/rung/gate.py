@@ -50,6 +50,14 @@ SCHEMA_MAJOR = "evidence-bundle/v2"
 # "regenerate" message (exit 2) rather than silently blocked: v2 changed the
 # meaning of the integers, so a v1 bundle cannot be honestly scored under v2.
 SCHEMA_PRIOR = "evidence-bundle/v1"
+# The policy format this gate can read, and its predecessor. Same posture as the
+# schema major, for the same reason: the majors disagree about what the numbers
+# MEAN (v1's rung ladder was 0..4 and its contexts included values v2 does not
+# have), so `min_rung: 1` is permissive under v1 and maximal under v2. A version
+# this gate does not know is a document whose semantics it would have to guess,
+# and guessing is the one thing the gate does not do.
+POLICY_VERSION = 2
+POLICY_VERSION_PRIOR = 1
 TIERS = ("low", "medium", "high", "critical")
 # CONTEXTS is a 2-value ordinal ladder of independence: author (the producer) <
 # independent (a blind reviewer that is not the producer). RANK is derived from
@@ -247,6 +255,28 @@ def validate_policy(policy: dict) -> None:
     """Fail closed: a policy that can't be trusted to enforce is an error."""
     if not isinstance(policy, dict):
         raise PolicyError("policy is not a table")
+    # Version FIRST, before the unknown-key check. A policy from a future rung
+    # arrives carrying both a new version and new keys; reporting the unknown key
+    # would send the operator hunting a typo when the real answer is that this
+    # gate is too old to read the document. Order is the diagnostic.
+    if "version" not in policy:
+        raise PolicyError(f"policy missing required key: version (expected "
+                          f"{POLICY_VERSION})")
+    ver = policy["version"]
+    if isinstance(ver, bool) or not isinstance(ver, int):
+        raise PolicyError(f"policy version must be the integer {POLICY_VERSION}; "
+                          f"got {ver!r}")
+    if ver == POLICY_VERSION_PRIOR:
+        raise PolicyError(
+            f"policy declares v{POLICY_VERSION_PRIOR}, which this gate "
+            f"(policy v{POLICY_VERSION}) does not score: v{POLICY_VERSION} "
+            f"changed the meaning of the rung floors and the context values. "
+            f"Regenerate the policy against v{POLICY_VERSION} (see policy/README.md); "
+            f"do not renumber the version by hand.")
+    if ver != POLICY_VERSION:
+        raise PolicyError(f"unknown policy version {ver}: this gate reads policy "
+                          f"v{POLICY_VERSION}. A newer policy may reuse these keys "
+                          f"with different meanings, so it blocks; upgrade rung.")
     unknown = set(policy) - KNOWN_POLICY_KEYS
     if unknown:
         raise PolicyError(f"unknown policy keys (typo? nesting?): {sorted(unknown)}")

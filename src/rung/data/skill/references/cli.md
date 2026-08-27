@@ -133,7 +133,9 @@ Execution:
 - `--out <dir>`: output dir for `bundle.json` + `artifacts/`, default
   `./.rung/output`.
 - `--policy <file>`: policy JSON, default the bundled default policy.
-- `--no-gate`: emit the bundle but do not run the gate.
+- `--no-gate`: emit the bundle but do not run the gate. No policy is resolved and
+  no verdict is reached, so this exits `2` (cannot-evaluate), never `0`. Gate the
+  bundle in a later step (`rung gate <bundle>`) to get a verdict.
 
 Server surfaces (a persistent server answers then stays alive, so a plain run
 hits `--timeout`). These treat answered-then-alive as a completed observation

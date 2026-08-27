@@ -18,6 +18,10 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
+    # `rung run` kills its probe by process group (os.killpg/SIGKILL), so the
+    # witness is POSIX-only and refuses other platforms up front. `rung gate` and
+    # `rung attest` spawn nothing and run anywhere Python does.
+    "Operating System :: POSIX",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",

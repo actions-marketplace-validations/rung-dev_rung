@@ -414,7 +414,10 @@ class RunConformance(unittest.TestCase):
         )
         r = self.run_it("--rung", "1", "--surface", "cli", "--timeout", "1",
                         "--no-gate", "--", sys.executable, str(probe))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # --no-gate evaluates nothing, so 2 (cannot-evaluate), not 0. This test
+        # only cares that the group was reaped; the code is asserted so a change
+        # to it is deliberate rather than incidental.
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         time.sleep(6)  # outlast the grandchild's 5s arm-delay
         self.assertFalse(sentinel.exists(),
                          "grandchild outlived the timeout: process group was not reaped")
@@ -905,6 +908,94 @@ class RunConformance(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertNotIn("Traceback", p.stderr)
         self.assertIn("internal error", p.stderr)
+
+    # -- --no-gate never reports a pass ---------------------------------
+    def test_no_gate_exits_cannot_evaluate(self):
+        # --no-gate resolves no policy, pins none, and runs no gate (see
+        # _policy_path), so it reaches no verdict. Returning 0 handed out the ONE
+        # code the contract reserves for pass ("only exit 0 is pass", SKILL.md),
+        # which made `rung run --no-gate && ship` ship an ungated run. 2 =
+        # cannot-evaluate is the honest code and needs no fourth one.
+        probe = self._pyc("print('hi')")
+        r = self.run_it("--rung", "1", "--surface", "cli", "--no-gate", "--", *probe)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--no-gate", r.stderr)
+        # The bundle is still written: --no-gate is a bundle-authoring mode, and
+        # the 2 is about the absence of a verdict, not a failure to witness.
+        b = self.bundle()
+        self.assertEqual(b["claims"][0]["rung"], 1)
+        self.assertNotIn("policy_pin", b, "--no-gate resolves no policy, so it pins none")
+
+    def test_run_never_mints_exit_pass_itself(self):
+        # The generalization of the --no-gate fix, and the invariant that keeps it
+        # from regressing anywhere else: run.py must never hand out exit 0 on its
+        # own. Every 0 from `rung run` is a gate verdict returned through
+        # result["exit_code"], so a 0 always means a gate said pass. A source
+        # check, because the property is "no such code path exists", which no
+        # single invocation can demonstrate.
+        src = (SRC / "rung" / "run.py").read_text()
+        self.assertNotIn("EXIT_PASS", src,
+                         "run.py must not return gate.EXIT_PASS: exit 0 may only come "
+                         "from a gate verdict")
+
+    def test_no_gate_bundle_still_gates_clean_afterwards(self):
+        # Proof that the 2 is only about "not evaluated": gating the SAME bundle
+        # in a second step passes. Without this, exit 2 could be read as "the
+        # bundle is bad".
+        probe = self._pyc("print('hi')")
+        self.run_it("--rung", "1", "--surface", "cli", "--no-gate", "--", *probe)
+        out = self.tmp / ".rung" / "output"
+        g = subprocess.run([sys.executable, "-m", "rung.gate", str(out / "bundle.json")],
+                           cwd=self.tmp, capture_output=True, text=True, env=_env_with_src())
+        self.assertEqual(g.returncode, 0, g.stdout + g.stderr)
+
+    def test_no_gate_blocked_bundle_still_exits_2(self):
+        # The case that made this a live foot-gun: a witnessed TIMEOUT forces
+        # verdict=blocked and records an undismissed blocker gap, and --no-gate
+        # used to report that as exit 0.
+        probe = self._pyc("import time; time.sleep(5)")
+        r = self.run_it("--rung", "1", "--surface", "cli", "--timeout", "1",
+                        "--no-gate", "--", *probe)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        b = self.bundle()
+        self.assertEqual(b["claims"][0]["verdict"], "blocked")
+        self.assertTrue(any(g["id"] == "timeout" and g["severity"] == "blocker"
+                            for g in b.get("gaps", [])), b.get("gaps"))
+
+    # -- POSIX-only refusal ---------------------------------------------
+    # The probe is killed by PROCESS GROUP (os.getpgid / os.killpg / SIGKILL),
+    # which exists only on POSIX. Off-POSIX those raise AttributeError, which no
+    # caught tuple in _kill_group covers, so every timeout or server-mode run
+    # would surface as an opaque fail-closed "internal error". main() refuses up
+    # front instead. There is no non-POSIX platform in this suite, so the refusal
+    # is driven by flipping the module's platform constant in a real subprocess
+    # (the established pattern above), not by mutating os.name.
+    def _non_posix_driver(self, args: list) -> subprocess.CompletedProcess:
+        driver = ("import sys, rung.run as r\n"
+                  "r.PLATFORM_IS_POSIX = False\n"
+                  f"sys.exit(r.main({args!r}))\n")
+        return subprocess.run([sys.executable, "-c", driver], cwd=self.tmp,
+                              capture_output=True, text=True, env=_env_with_src())
+
+    def test_non_posix_refuses_before_launching(self):
+        p = self._non_posix_driver(["--rung", "1", "--surface", "cli",
+                                    "--", sys.executable, "-c", "print('hi')"])
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("POSIX", p.stderr)
+        # Refused BEFORE the probe runs: nothing is witnessed, so no bundle and no
+        # output dir. A half-written bundle from an unsupported platform would be
+        # worse than no bundle.
+        self.assertFalse((self.tmp / ".rung").exists(),
+                         "a refused platform must not write an output dir")
+
+    def test_non_posix_still_serves_help(self):
+        # The refusal sits AFTER argument parsing on purpose: reading --help is
+        # how an operator finds out what rung does, and must work on a platform
+        # that cannot run a probe.
+        p = self._non_posix_driver(["--help"])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("usage", p.stdout.lower())
 
 
 if __name__ == "__main__":

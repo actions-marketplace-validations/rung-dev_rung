@@ -373,6 +373,69 @@ class GateCase(unittest.TestCase):
         self.assertEqual(r["verdict"], "block")
         self.assertTrue(any("polarity unverifiable" in x for x in r["reasons"]))
 
+    # --- policy version: the gate refuses to guess what a policy means -------
+    def test_policy_missing_version_is_policy_error(self):
+        """`version` is required, not decorative. A policy with no version is a
+        policy whose semantics the gate cannot know, so it blocks rather than
+        reading it under whatever the current major happens to mean."""
+        bad = {k: v for k, v in GOOD_POLICY.items() if k != "version"}
+        with self.assertRaises(gate.PolicyError):
+            gate.validate_policy(bad)
+
+    def test_policy_future_version_is_policy_error(self):
+        """A policy from a future rung blocks, and says so. It may reuse today's
+        keys with different meanings, which no other check can catch."""
+        bad = {**GOOD_POLICY, "version": 9999}
+        with self.assertRaises(gate.PolicyError) as cm:
+            gate.validate_policy(bad)
+        self.assertIn("9999", str(cm.exception))
+
+    def test_policy_prior_version_names_the_regenerate_path(self):
+        """A v1 policy gets its own message: its rung ladder was 0..4 and its
+        contexts included values v2 does not have, so `min_rung: 1` means
+        something different under each major. Mirrors the v1 BUNDLE refusal."""
+        bad = {**GOOD_POLICY, "version": 1}
+        with self.assertRaises(gate.PolicyError) as cm:
+            gate.validate_policy(bad)
+        msg = str(cm.exception)
+        self.assertIn("v1", msg)
+        self.assertIn("regenerate", msg.lower())
+
+    def test_policy_version_checked_before_unknown_keys(self):
+        """Order is the point. A future policy carries a new version AND new keys;
+        reporting the unknown key first sends the operator hunting a typo when the
+        real answer is that this gate is too old to read the policy."""
+        bad = {**GOOD_POLICY, "version": 3, "require_change_anchor": ["high"]}
+        with self.assertRaises(gate.PolicyError) as cm:
+            gate.validate_policy(bad)
+        msg = str(cm.exception)
+        self.assertIn("3", msg)
+        self.assertNotIn("require_change_anchor", msg)
+
+    def test_policy_non_int_version_is_policy_error(self):
+        """A stringified or boolean version fails closed: `True == 1` in Python, so
+        a JSON `true` must not read as the v1 major either."""
+        for bad_val in ("2", 2.0, True, None, [2]):
+            bad = {**GOOD_POLICY, "version": bad_val}
+            with self.assertRaises(gate.PolicyError):
+                gate.validate_policy(bad)
+
+    def test_bundled_default_policy_declares_current_version(self):
+        """The shipped policy must satisfy the check it enforces on everyone else."""
+        self.assertEqual(DEFAULT_POLICY["version"], gate.POLICY_VERSION)
+        gate.validate_policy(DEFAULT_POLICY)
+
+    def test_policy_bad_version_blocks_not_crashes(self):
+        """End to end: a wrong-version policy exits BLOCK (30), not a usage error
+        and not a traceback. A malformed policy is a block, per the exit contract."""
+        p = self.tmp / "bv.json"
+        p.write_text(json.dumps(self.bundle(
+            {"id": "c1", "risk_tier": "low", "rung": 1, "context": "author",
+             "verdict": "pass", "artifacts": []})))
+        pol = self.tmp / "pv.json"
+        pol.write_text(json.dumps({**GOOD_POLICY, "version": 9999}))
+        self.assertEqual(self._exit([str(p), str(pol)]), gate.EXIT_BLOCK)
+
     # --- policy value-type: a mistyped-but-present policy fails closed -------
     def test_policy_noninteger_min_rung_is_policy_error(self):
         """min_rung values must be ints 0..1; a string used to crash later on

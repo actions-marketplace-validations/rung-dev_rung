@@ -114,24 +114,42 @@ except (ImportError, ValueError):
 
 SURFACES = ("cli", "server", "gui", "library", "agent", "ci")
 DEFAULT_TIMEOUT = 60
+# The witness kills its probe by PROCESS GROUP (see _kill_group), which needs
+# os.getpgid / os.killpg / signal.SIGKILL: POSIX only. Off-POSIX those raise
+# AttributeError, which no caught tuple in the kill path covers, so a timeout or
+# a server-mode run would fail closed to an opaque "internal error" exit 2.
+# main() refuses up front instead, naming the requirement. Kept as a module
+# constant rather than an inline os.name test so the refusal is testable without
+# mutating the os module. `rung gate` and `rung attest` spawn nothing and stay
+# platform-independent.
+PLATFORM_IS_POSIX = os.name == "posix"
 # Executables (a node/java runtime) routinely dwarf the gate's 64 MiB artifact
 # cap, so the provenance hash gets its own, larger ceiling. Past it the tool
 # records WHY the hash is absent rather than a bare null (finding: "unavailable"
 # was indistinguishable from "not attempted").
 PROVENANCE_HASH_CAP = 512 * 1024 * 1024
 # A probe can stream unbounded bytes (a chatty server, a runaway loop). Cap the
-# ACCUMULATED capture so a bundle can never grow without bound, and mirror the
-# gate's rule: truncation past the cap is RECORDED as a blocker gap, not
-# silently dropped. Matches the gate's MAX_ARTIFACT_BYTES so a capture that the
-# gate would refuse to hash never reaches it in the first place. Operators can
-# tune it down for constrained environments via RUNG_MAX_CAPTURE_BYTES.
+# ACCUMULATED capture, which the drain holds in memory, so neither RAM nor the
+# bundle grows without bound; truncation past the cap is RECORDED as a blocker
+# gap, never silently dropped. Operators can tune it DOWN for constrained
+# environments via RUNG_MAX_CAPTURE_BYTES.
+#
+# The default is the gate's per-artifact cap, and the two are related but not
+# identical: this bounds the SUM of stdout + stderr, while the gate caps EACH
+# artifact, so at the default no single capture can reach a size the gate refuses
+# to hash. Raising the env var above the gate's cap breaks that and the gate
+# blocks on "artifact exceeds"; the knob is documented down-only, so that is
+# operator misuse rather than a case to design around. 64 MiB itself is a
+# judgment call with wide headroom, not a derived figure: the largest capture
+# observed across the dogfood corpus is ~21 KB (a --help screen), the mean ~1 KB.
 def _parse_capture_cap() -> tuple[int, str | None]:
     """Read RUNG_MAX_CAPTURE_BYTES defensively at import: a malformed value must
     never crash the module (exit 1 traceback). Return (cap, error); on a bad
     value keep the default cap and carry an error string main() turns into a
     clean exit 2, so a bad knob fails closed rather than being silently honored
     or silently ignored."""
-    default = 64 * 1024 * 1024
+    # Read off the gate rather than a second literal, so the two cannot drift.
+    default = gate.MAX_ARTIFACT_BYTES
     raw = os.environ.get("RUNG_MAX_CAPTURE_BYTES")
     if raw is None:
         return default, None
@@ -242,7 +260,9 @@ def _parse(opts: list[str]) -> argparse.Namespace:
                    help="Scan the captures (after any --redact) and record a BLOCKER gap for each one "
                         "that still matches a secret pattern, so an obvious live secret cannot pass the "
                         "gate. Does not mutate. Heuristic -- a clean scan is not proof of a clean capture.")
-    p.add_argument("--no-gate", action="store_true", help="Emit the bundle but do not run the gate.")
+    p.add_argument("--no-gate", action="store_true",
+                   help="Emit the bundle but do not run the gate. Reaches no verdict, so it "
+                        "exits 2 (cannot-evaluate), never 0.")
     return p.parse_args(opts)
 
 
@@ -398,7 +418,12 @@ def _kill_group(proc) -> None:
     """Kill the probe's whole process group. The probe is launched with
     start_new_session=True, so it leads its own group; signalling the group takes
     down any children it spawned (a server's workers), not just the leader.
-    Falls back cleanly if the group is already gone."""
+    Falls back cleanly if the group is already gone.
+
+    POSIX only: os.getpgid, os.killpg, and signal.SIGKILL do not exist elsewhere.
+    Killing the leader alone would leave a server's workers running and break the
+    whole-tree guarantee, so the portability is not traded away here; main()
+    refuses a non-POSIX platform up front (PLATFORM_IS_POSIX)."""
     try:
         pgid = os.getpgid(proc.pid)
     except (ProcessLookupError, OSError):
@@ -746,6 +771,14 @@ def main(argv: list[str] | None = None) -> int:
         return gate.EXIT_USAGE
     opts_argv, probe = _split_probe(argv)
     ns = _parse(opts_argv)
+    # Refuse an unsupported platform BEFORE anything is launched or written: a
+    # half-witnessed bundle is worse than none. This sits after parsing so
+    # `--help` still works where a probe cannot run.
+    if not PLATFORM_IS_POSIX:
+        print(f"rung run: requires a POSIX platform (the probe is killed by process "
+              f"group: os.killpg/SIGKILL), which os.name={os.name!r} does not provide. "
+              f"`rung gate` and `rung attest` are platform-independent.", file=sys.stderr)
+        return gate.EXIT_USAGE
 
     if not probe:
         print("rung run: no probe given (expected `-- <argv> ...`)", file=sys.stderr)
@@ -956,7 +989,14 @@ def _finish(bundle: dict, out: pathlib.Path, policy, policy_sha, policy_file,
               "responsibility; see --redact / --scan-secrets)", file=sys.stderr)
 
     if no_gate:
-        return gate.EXIT_PASS
+        # Nothing was evaluated: --no-gate resolves no policy, pins none, and runs
+        # no gate. Exit 0 is the one code the contract reserves for pass, so
+        # returning it here handed a green light to a run with no verdict (a
+        # witnessed timeout writes verdict=blocked and still exited 0). 2 =
+        # cannot-evaluate is the honest code; the bundle is written either way.
+        print("rung run: --no-gate: bundle written, not evaluated (exit 2). Run "
+              "`rung gate` on it for a verdict.", file=sys.stderr)
+        return gate.EXIT_USAGE
 
     # --- run the gate over what we witnessed; exit with ITS verdict ------------
     # Re-verify the policy file against the sha pinned at launch. If the
