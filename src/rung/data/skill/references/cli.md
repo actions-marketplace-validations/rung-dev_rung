@@ -41,6 +41,13 @@ Accepted before or with any subcommand (a shared parent parser):
   stderr is a TTY, `NO_COLOR` is unset, and `--no-color` is absent; the verdict
   on stdout is never colored.
 
+`--version` is accepted at the top level ONLY, not with a subcommand, and is
+not part of the shared parent: a subcommand that inherited it would let `rung run
+--version` answer for itself instead of witnessing the run. `rung --version`
+prints the same bytes as `rung version`; pairing it with a command is a named
+usage error (exit `2`), never a silent drop of either half. After `--` it belongs
+to the probe, so `rung run ... -- mytool --version` asks mytool.
+
 There is **no** `--json` flag: `gate` and `run` already print the JSON verdict
 to stdout unconditionally.
 
@@ -53,7 +60,7 @@ rung gate   [global] BUNDLE [POLICY]            gate an authored bundle (JSON ve
 rung check  [global] BUNDLE [POLICY]            alias for gate
 rung doctor [global] [BUNDLE]                   read-only preflight; exit 0/2 only
 rung skill  [global] [--print | --install DEST] [--force]   surface the packaged skill
-rung version                                    schema major + gate sha256 + resolved paths
+rung version | rung --version                   release version + schema major + gate sha256
 rung help / -h / --help                         top-level usage
 ```
 
@@ -247,10 +254,12 @@ the gate's verdict (`0`/`30`/`2`).
 rung doctor [bundle.json]
 ```
 
-Read-only preflight. Reports on the environment and, if given a bundle, whether
-it parses as JSON (a parse check, not full bundle validation). Never runs the
-gate and never ships a verdict; exits `0` (ok) or `2` (a problem worth fixing
-first).
+Read-only preflight. Reports the release version, the environment, and, if given
+a bundle, whether it parses as JSON (a parse check, not full bundle validation).
+Never runs the gate and never ships a verdict; exits `0` (ok) or `2` (a problem
+worth fixing first). This is the output to paste into a bug report: it names the
+release outright, so no one has to recognize a sha. The version line is an
+ok-line, so `--quiet` mutes it like the others.
 
 ### rung skill
 
@@ -268,5 +277,7 @@ skill's path. Exits `0`/`2`.
 
 ### rung version
 
-Prints the schema major, the gate's own sha256 (bound into every verdict), and
-the resolved filesystem paths of the `rung` and `gate` modules in use.
+Prints the release version, the schema major, the gate's own sha256 (bound into
+every verdict), and the resolved filesystem paths of the `rung` and `gate`
+modules in use. The version is read from the package, so it is the one answer
+to "which rung is this" that does not require recognizing a hash.

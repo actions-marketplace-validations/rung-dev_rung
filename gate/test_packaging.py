@@ -39,6 +39,30 @@ BUNDLED_SKILL = SRC / "rung" / "data" / "skill"
 SOURCE_SKILL = REPO / "skill"
 PYPROJECT = REPO / "pyproject.toml"
 
+# Three values in this repo have exactly one source of truth and are hand-copied
+# elsewhere: the package version (src/rung/__init__.py), the gate's self-hash, and
+# the default policy's hash. Every copy is somewhere that can go stale in silence,
+# and one already had: at the 0.6.0 tag the README's illustrative gate_sha256 still
+# showed the 0.5.1 gate, because nothing compared the two. The tests at the bottom
+# of this file are that comparison.
+#
+# (path relative to REPO, what it pins, regex capturing the version)
+VERSION_PINS = (
+    ("action.yml", "the action's default rung-ai version", r'default:\s*"(\d+\.\d+\.\d+)"'),
+    ("README.md", "the container tag", r"ghcr\.io/rung-dev/rung:(\d+\.\d+\.\d+)"),
+    ("README.md", "the action ref", r"rung-dev/rung@v(\d+\.\d+\.\d+)"),
+    ("npm/README.md", "the container tag", r"ghcr\.io/rung-dev/rung:(\d+\.\d+\.\d+)"),
+    ("npm/README.md", "the action ref", r"rung-dev/rung@v(\d+\.\d+\.\d+)"),
+    ("npm/bin/cli.js", "the container tag", r"ghcr\.io/rung-dev/rung:(\d+\.\d+\.\d+)"),
+    ("npm/package.json", "the npm package version", r'"version":\s*"(\d+\.\d+\.\d+)"'),
+)
+# Files that must carry NO version literal, because each derives the version at
+# build or release time: pyproject.toml reads __version__ via hatchling, and the
+# workflows tag from the git tag or publish whatever the wheel declares. A literal
+# here would mistag an image or mispublish a release with nothing to catch it.
+VERSION_FREE = (PYPROJECT, REPO / "Dockerfile") + tuple(
+    sorted((REPO / ".github" / "workflows").glob("*.yml")))
+
 
 @contextlib.contextmanager
 def _muffle():
@@ -446,6 +470,59 @@ class PackagingArtifacts(unittest.TestCase):
         self.assertIsNotNone(
             re.search(r'(?m)^rung\s*=\s*"rung\.cli:main"\s*$', text),
             "pyproject.toml must declare [project.scripts] rung = \"rung.cli:main\"")
+
+    # --- single-source values and their hand-copied pins ---------------------
+
+    def test_release_version_pins_match_the_package_version(self):
+        # __version__ is the single source of truth (hatchling builds the wheel
+        # from it), and seven other places restate it by hand. Nothing checked
+        # them, so the release checklist lived in a gitignored note; this is the
+        # checklist as a test. It goes red the moment __version__ is bumped and a
+        # pin is not, which is the point.
+        import rung
+        for rel, label, pattern in VERSION_PINS:
+            text = (REPO / rel).read_text()
+            found = re.findall(pattern, text)
+            # Anti-vacuity: a moved pin or a stale regex must fail loudly rather
+            # than pass by matching nothing.
+            self.assertTrue(found, f"{rel}: found no pin for {label} via {pattern!r}")
+            for got in found:
+                self.assertEqual(got, rung.__version__,
+                                 f"{rel} pins {label} at {got}; __version__ is {rung.__version__}")
+
+    def test_no_version_literal_where_the_version_is_derived(self):
+        import rung
+        for path in VERSION_FREE:
+            if not path.exists():
+                continue
+            self.assertNotIn(rung.__version__, path.read_text(),
+                             f"{path.name} must derive the version, never pin it")
+
+    def test_readme_shas_match_the_gate_and_policy_it_ships(self):
+        # The README shows a worked verdict with a truncated gate_sha256 and
+        # policy_sha256. Both are illustrative but not decorative: they name the
+        # exact logic and policy a reader would reproduce, and the gate one had
+        # been wrong for a full release. Compare against what the gate actually
+        # emits under its bundled default policy, not a reimplementation of how
+        # the two hashes are derived.
+        #
+        # Scoped to README.md on purpose. The same shas appear in
+        # gate/cases/*/artifacts/*.stdout, but those are RECORDED EVIDENCE whose
+        # bytes the case bundles hash; they preserve what an older gate emitted and
+        # must never be rewritten to match today's.
+        import rung.gate as gate
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            gate.main([str(FLAGSHIP)])
+        verdict = json.loads(buf.getvalue())
+        readme = (REPO / "README.md").read_text()
+        for key in ("gate_sha256", "policy_sha256"):
+            m = re.search(r'"' + key + r'": "([0-9a-f]+)…"', readme)
+            self.assertIsNotNone(m, f"README.md no longer shows a truncated {key}")
+            shown = m.group(1)
+            self.assertTrue(verdict[key].startswith(shown),
+                            f"README.md shows {key} {shown}...; the gate emits "
+                            f"{verdict[key][:len(shown)]}...")
 
 
 if __name__ == "__main__":

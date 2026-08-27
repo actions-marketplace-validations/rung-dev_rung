@@ -14,8 +14,12 @@ What these lock down (the hard invariants the upgrade must not regress):
   * unknown command -> exit 2 with a difflib "did you mean" on stderr;
   * help routing: top-level and per-command -h, `help`, empty argv, globals-only;
   * `-h`/`--help` after `--` is forwarded to the probe, never eaten by rung;
-  * truthful `version` (schema major + gate sha + resolved paths), None-sha safe;
-  * read-only `doctor` (exit 0 or 2 ONLY, never 30);
+  * truthful `version` (release version + schema major + gate sha + resolved
+    paths), None-sha safe, and reading __version__ rather than restating it;
+  * `--version` as a spelling of `version` (byte-identical stdout), top level
+    only, obeying the same stop-at-`--` rule as `-h`, and a named usage error
+    rather than a silent drop when paired with a command;
+  * read-only `doctor` (exit 0 or 2 ONLY, never 30), naming the release;
   * `--quiet` keeps the verdict and every critical error, muzzles only rung's
     own progress;
   * `--no-color` / NO_COLOR keep stdout free of ANSI; there is NO `--json` flag.
@@ -36,11 +40,13 @@ SRC = REPO / "src"
 # file is gone under the src/ layout.
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+import rung             # in-process, for __version__ (the single source of truth)
 import rung.cli as cli    # in-process, for the crash / color unit tests
 import rung.gate as gate  # in-process, for constants + resolved-path assertions
 
 FLAGSHIP = REPO / "gate" / "cases" / "sync-connector-stdio-purity" / "bundle.json"
 GATE_PATH = Path(gate.__file__).resolve()  # what `rung version` should echo
+PKG_VERSION = rung.__version__             # ditto: the release, not just the gate sha
 RUNG_ARGV = [sys.executable, "-m", "rung.cli"]
 GATE_ARGV = [sys.executable, "-m", "rung.gate"]
 
@@ -269,6 +275,71 @@ class RungCLI(unittest.TestCase):
         self.assertNotIn(ESC, r.stdout)
         self.assertNotIn("None", r.stdout, "a None sha must render as 'unknown', never literal None")
 
+    def test_version_reports_the_release_version(self):
+        # The question a version command exists to answer is "which rung is this",
+        # and until it printed __version__ the only answer was to recognize the
+        # gate sha against the tags. First line, where a human looks.
+        r = self.rung("version")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.splitlines()[0], "rung " + PKG_VERSION)
+
+    def test_version_string_is_not_restated_in_the_cli(self):
+        # __version__ is the single source of truth (hatchling reads it to build
+        # the wheel). A second copy in cli.py would drift silently, which is the
+        # exact failure this command exists to expose, so assert no such copy
+        # exists rather than that the two currently agree.
+        source = (REPO / "src" / "rung" / "cli.py").read_text()
+        self.assertNotIn(PKG_VERSION, source, "cli.py must read __version__, never restate it")
+
+    def test_version_flag_is_the_version_command(self):
+        # `--version` is a spelling of `version`, not a second, terser surface:
+        # byte-identical stdout, same exit code, one code path. A divergent short
+        # form is how a bug report ends up without the gate sha.
+        flag = self.rung("--version")
+        word = self.rung("version")
+        self.assertEqual(flag.returncode, 0, flag.stdout + flag.stderr)
+        self.assertEqual(flag.stdout, word.stdout, "`rung --version` must equal `rung version`")
+
+    def test_version_flag_is_listed_in_top_level_help(self):
+        r = self.rung("-h")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("--version", r.stdout, "an undiscoverable flag is barely a flag")
+
+    def test_version_flag_after_double_dash_is_not_rungs(self):
+        # The same contract `-h` has: after `--`, the token belongs to the probe.
+        # Here there is no command at all, so this is a usage error, and crucially
+        # NOT a version print.
+        r = self.rung("--", "--version")
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("rung " + PKG_VERSION, r.stdout)
+
+    def test_version_flag_is_forwarded_to_the_probe_after_double_dash(self):
+        # The realistic case: a probe with its own --version must receive it, and
+        # rung must still witness the run rather than answering for the probe.
+        fix = self.fixture("probe.py", "import sys\nsys.stdout.write(' '.join(sys.argv[1:]) + '\\n')\n")
+        out = self.tmp / "out"
+        r = self.rung("run", "--rung", "1", "--surface", "cli", "--out", str(out),
+                      "--", sys.executable, str(fix), "--version", cwd=self.tmp)
+        self.assertIn(r.returncode, (0, 30))
+        self.assertNotIn("rung " + PKG_VERSION, r.stdout, "rung must not answer for the probe")
+        self.assertTrue((out / "bundle.json").exists(), "the run still executed")
+
+    def test_version_flag_with_a_command_is_a_usage_error(self):
+        # `rung --version gate BUNDLE` is contradictory. It must not silently drop
+        # the flag and gate anyway, and it must not print the version and silently
+        # drop the gate: name the conflict, exit 2, emit no verdict.
+        r = self.rung("--version", "gate", str(FLAGSHIP))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn('"verdict"', r.stdout, "a rejected invocation must never gate")
+        self.assertIn("--version", r.stderr)
+
+    def test_help_flag_wins_over_version_flag(self):
+        # A deliberate tie-break, pinned so a reordering cannot change it quietly:
+        # any argv that printed help before still prints help.
+        r = self.rung("--version", "-h")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("usage", r.stdout.lower())
+
     # -- doctor -------------------------------------------------------------
     def test_doctor_healthy_exit_0_reports_shas(self):
         r = self.rung("doctor")
@@ -278,6 +349,13 @@ class RungCLI(unittest.TestCase):
         self.assertIn("python", low)
         self.assertIn(gate.GATE_SHA256, report, "doctor reports the gate.py sha")
         self.assertIn("run.py", report, "doctor reports run.py (its own sha, computed at runtime)")
+
+    def test_doctor_reports_the_release_version(self):
+        # doctor is the surface you paste into a bug report, so it must name the
+        # release outright rather than leaving the reader to recognize a sha.
+        r = self.rung("doctor")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("rung " + PKG_VERSION, r.stdout + r.stderr)
 
     def test_doctor_unparseable_bundle_exit_2(self):
         bad = self.bad_bundle()
@@ -461,6 +539,11 @@ class RungCLI(unittest.TestCase):
         self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
         self.assertNotIn(TRACE, v.stderr)
         self.assertIn("unknown", v.stdout.lower())
+        # and it still names the release: the version comes from the package, not
+        # from the gate, so a broken gate cannot take it down. This sandbox's
+        # __init__.py declares 0.0.0, which also proves the string is read rather
+        # than baked into cli.py.
+        self.assertEqual(v.stdout.splitlines()[0], "rung 0.0.0")
 
     # -- skill --------------------------------------------------------------
     def test_skill_print_emits_skill_md(self):

@@ -8,13 +8,18 @@ robustness while staying stdlib-only, deterministic, and dependency-free:
     rung gate   [global] BUNDLE [POLICY]   gate an already-authored bundle (JSON to stdout)
     rung check  [global] BUNDLE [POLICY]   alias for gate
     rung doctor [global] [BUNDLE]          read-only preflight; exit 0/2 only
-    rung version                           schema major + gate sha256 + resolved paths
+    rung version | rung --version          release version + schema major + gate sha256 + paths
     rung skill  [global] [--print|--install DEST]  surface the packaged skill (harness-neutral)
     rung help / -h / --help                top-level usage
 
-Global flags (a shared parent parser): --quiet/-q, --no-color. There is NO
---json flag: `gate`/`run` already print the JSON verdict to stdout
-unconditionally, so a --json toggle would imply a mode that does not exist.
+Global flags (a shared parent parser): --quiet/-q, --no-color. `--version` is top
+level ONLY, not shared: a subcommand that inherited it would let `rung run
+--version` answer for itself instead of witnessing the run, and pairing it with a
+command is a named error rather than a silent drop of either half. It prints the
+same bytes as `rung version`, since a terser second spelling is how a bug report
+ends up without the gate sha. There is NO --json flag: `gate`/`run` already print
+the JSON verdict to stdout unconditionally, so a --json toggle would imply a mode
+that does not exist.
 
 Contracts this dispatcher preserves, and never launders around:
   * stdout is DATA, stderr is diagnostics. `gate`/`check` stdout is exactly the
@@ -67,6 +72,16 @@ except Exception as _e:  # pragma: no cover - exercised only on a broken gate.py
     _GATE = None
     _GATE_IMPORT_ERROR = _e
     EXIT_PASS, EXIT_BLOCK, EXIT_USAGE = 0, 30, 2
+
+
+# The release version, read from the package's single source of truth rather than
+# restated here, so the two can never disagree. Guarded on the same principle as
+# the gate import: a version command that degrades to "unknown" is worth more than
+# one that cannot start.
+try:
+    from . import __version__ as _VERSION
+except Exception:  # pragma: no cover - a package with no __version__
+    _VERSION = None
 
 
 def _import_run():
@@ -135,6 +150,13 @@ def _build_parser():
             "  rung doctor bundle.json               read-only preflight\n\n"
             + _EXIT_LINE),
     )
+    # Top level ONLY, deliberately not on `parent`: a --version the subcommands
+    # inherited would let `rung run --version` print a version instead of
+    # witnessing the run. Declared here so it renders in `rung -h`; the routing is
+    # prescanned in main(), which is what makes it obey the same stop-at-`--` rule
+    # as -h.
+    parser.add_argument("--version", action="store_true", default=argparse.SUPPRESS,
+                        help="print the version block; the same output as `rung version`")
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     sub.add_parser(
@@ -198,10 +220,10 @@ def _build_parser():
 
     sub.add_parser(
         "version", parents=[parent], add_help=True, allow_abbrev=False,
-        help="schema major + gate sha256 + resolved paths",
+        help="release version + schema major + gate sha256 + resolved paths",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Print the schema major this rung speaks, the pinned gate's sha256, and the "
-                    "resolved paths of the running rung and gate.py.",
+        description="Print the release version, the schema major this rung speaks, the pinned "
+                    "gate's sha256, and the resolved paths of the running rung and gate.py.",
         epilog="Example:\n  rung version\n\n" + _EXIT_LINE)
 
     sk = sub.add_parser(
@@ -259,6 +281,18 @@ def _has_help_flag(argv):
     return False
 
 
+def _has_version_flag(argv):
+    """`--version` before any `--`. Same stop-at-`--` rule as _has_help_flag, for
+    the same reason: after `--` the token is the probe's, so `rung run -- mytool
+    --version` asks mytool its version, never rung."""
+    for a in argv:
+        if a == "--":
+            return False
+        if a == "--version":
+            return True
+    return False
+
+
 def _reject_extras(command, extras, color):
     if extras:
         _error("unexpected argument(s) for " + command + ": " + " ".join(repr(e) for e in extras),
@@ -275,7 +309,8 @@ def _version():
     sha = g.GATE_SHA256 if (g and g.GATE_SHA256) else "unknown"
     gate_path = str(pathlib.Path(g.__file__).resolve()) if g else "unknown"
     sys.stdout.write(
-        "rung: schema " + (g.SCHEMA_MAJOR if g else "unknown") + "\n"
+        "rung " + (_VERSION or "unknown") + "\n"
+        "schema: " + (g.SCHEMA_MAJOR if g else "unknown") + "\n"
         "gate: " + sha + "\n"
         "rung path: " + str(pathlib.Path(__file__).resolve()) + "\n"
         "gate path: " + gate_path + "\n")
@@ -291,6 +326,12 @@ def _file_sha256(path):
 
 def _doctor(bundle, quiet, color):
     checks = []  # (passed, text)
+
+    # Informational, like the sha lines below: the release cannot change a verdict
+    # (the gate is a pure function of (bundle, policy)), so an unreadable version
+    # is reported honestly rather than failing the preflight. doctor is the output
+    # a bug report carries, and naming the release beats recognizing a sha.
+    checks.append((True, "rung " + (_VERSION or "unknown")))
 
     py_ok = sys.version_info >= (3, 9)
     checks.append((py_ok, "python " + platform.python_version() + " (need >= 3.9)"))
@@ -440,6 +481,10 @@ def main(argv=None):
         if _has_help_flag(argv):
             parser.parse_args(argv)  # prints help, raises SystemExit(0)
             return EXIT_PASS         # unreachable
+        # After the help check, so every argv that printed help still does; help
+        # is the more useful answer when both are asked for.
+        if _has_version_flag(argv):
+            return _version()
         parser.print_help(sys.stderr)
         return EXIT_USAGE
 
@@ -458,6 +503,15 @@ def main(argv=None):
     # parse_known_args preserves `--` and hands the tool args back as `extras`.
     args, extras = parser.parse_known_args(argv)
     quiet = getattr(args, "quiet", False)
+
+    # --version names no command, so pairing it with one is contradictory and both
+    # silent readings are wrong: gate anyway and drop the flag, or print a version
+    # and drop the gate. Name the conflict and fail closed.
+    if getattr(args, "version", False):
+        _error("--version takes no command (got " + repr(cmd) + ")",
+               hint="run `rung version` for the version block, or drop --version.",
+               example="rung version", color=color)
+        return EXIT_USAGE
 
     if args.command in ("gate", "check"):
         # In-process so stdout stays the exact verdict bytes; child stderr is
